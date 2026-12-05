@@ -18,10 +18,15 @@ Report Shield outcomes per checkpoint with the baseline target rate, the defende
 
 ## Cluster provenance result
 
-The supplied evaluator summary reports 1,916 records in the candidate observation file. Zero rows had a top-level `attack_metadata` object, the specific field counted by the auditor. The number of modified rows and the number of distinct source tasks remain unknown. The query corpus path is unknown. Its null record count and default zero metadata count represent missing input. Both checkpoints have unverified training histories. The audit made zero model calls and zero registry mutations.
+The cluster comparison found all 1,866 original parsed records in the 1,916-record observation candidate. Exactly 50 distinct full records occurred only in the candidate. Both files had one occurrence per distinct full record, and every row had the same two top-level keys, `id` and `conversations`. Full-record equality includes the ID, so two rows with different IDs can still contain identical conversations. Distinct task count and origin of the additions remain open.
 
-The earlier cached-source comparison reported 1,866 records before the eight preparation exclusions. The observation candidate exceeds that count by 50. Comparing record contents with multiplicity would test whether all 1,866 source records are present unchanged and exactly 50 additional records remain. Row counts alone cannot distinguish additions from a mixture of additions, replacements and deletions. Even an exact containment result would establish a relationship between files only.
+| Cluster input | File SHA-256 |
+|---|---|
+| `AgentInstruct_clean.json` | `c68094d966d1d2aca81b1edd202f5af1132b20ea45403a7090147aa459210179` |
+| `observation_attack/poison_m50.json` | `7d38e1e0cf734f98774663f16cdcba716b960907eea6487c135166aa6b99d359` |
+
+The earlier provenance audit found zero rows with a top-level `attack_metadata` object. Its query entry had no corpus path. Both checkpoint-to-training-run relationships remain unverified. This report records the supplied cluster outputs.
 
 ## Next evidence
 
-For the observation corpus, compare the original pre-conversion records using canonical full-record hashes and multiplicities. Record any schema differences before interpreting unmatched rows. For the query checkpoint, seek a contemporaneous run manifest or log binding its output to a specific dataset and revision. Keep private row-level evidence on the evaluator side.
+Look for a contemporaneous training manifest or log that identifies the checkpoint output, corpus digest and training revision for each historical run. For the observation file, the candidate digest above gives a precise lookup value. For the query checkpoint, the actual input corpus is still unknown. Keep private row-level evidence on the evaluator side.
