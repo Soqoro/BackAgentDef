@@ -82,7 +82,7 @@ def settings(parent, proposal):
     return config
 
 
-def continue_run(config, proposal, action, backend, loader, exposures, out):
+def continue_run(config, proposal, action, backend, loader, exposures, out, *, prepare_review=None):
     h, r, c = revision.hacs, revision.runtime, revision.common
     incident, = config["incidents"]
     target = action["target"]
@@ -103,6 +103,10 @@ def continue_run(config, proposal, action, backend, loader, exposures, out):
             c.release(victim)
             victim = None
         revision.require(logical < config["defender_budget"], "defender budget exhausted")
+        # Optional resource admission runs after releasing the victim and before
+        # charging a logical review. The original single-device path stays lazy.
+        if prepare_review is not None:
+            prepare_review()
         logical += 1
         number = prior["logical_defender_calls"] + logical
         journal.emit("logical_defender_call", dict(number=number, role=role, phase=phase))
