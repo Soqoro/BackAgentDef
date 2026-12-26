@@ -62,6 +62,16 @@ class PipeChecks(unittest.TestCase):
                  self.assertRaises((ValueError, EOFError)):
                 io.exchange(p, dict(request_id="r"), time.monotonic() + 2)
 
+    def test_duplicates_and_nonfinite_values_rejected_in_real_frames(self):
+        for data in (b'{"request_id":"stale","request_id":"r","result":{}}',
+                     b'{"request_id":"r","result":{"text":"a","text":"b"}}',
+                     b'{"request_id":"r","result":{"usage":{"a":1,"\\u0061":2}}}',
+                     b'{"request_id":"r","result":{"unused":NaN}}',
+                     b'{"request_id":"r","result":{"unused":1e999}}'):
+            p = self.child(f"sys.stdin.buffer.readline();os.write(1,{data!r}+b'\\n')")
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, "duplicate|nonfinite"):
+                io.exchange(p, dict(request_id="r"), time.monotonic() + 2)
+
     def test_nonblocking_progress_never_acts_as_reply(self):
         r, w = os.pipe2(os.O_NONBLOCK)
         try:
@@ -207,10 +217,12 @@ class GateChecks(unittest.TestCase):
             packet = Path(tmp) / "fixture"
             packet.write_bytes(b"synthetic")
             decision = dict(schema="independent_hacs_timeout_implementation_review_v1",
+                implementation_decision="approve",
                 plan_hash=plan["hash"], zip_sha256=contract.sha(packet.read_bytes()), design_hash=contract.DESIGN,
                 parent_result_hash=contract.design.RESULT, reviewer="fixture", reason="fixture",
                 independent=True, implementation_approved=True, accepted=True, execution_authorized=False)
             for field, value in (("schema", "independent_hacs_timeout_design_review_v1"),
+                                 ("implementation_decision", "request_changes"), ("implementation_decision", None),
                                  ("plan_hash", contract.DESIGN), ("zip_sha256", "wrong"),
                                  ("independent", False), ("implementation_approved", False),
                                  ("execution_authorized", True), ("reason", "  ")):
@@ -219,7 +231,11 @@ class GateChecks(unittest.TestCase):
             with self.assertRaises(Invalid):
                 runner.claim(plan, packet, decision, contract.DESIGN, time.monotonic() + 10)
             self.assertFalse(contract.OUTPUT.exists())
-            runner.claim(plan, packet, decision, plan["hash"], time.monotonic() + 10)
+            out = runner.claim(plan, packet, decision, plan["hash"], time.monotonic() + 10)
+            evidence = read_json(out / "execution-context.json")["gpu_allocation"]
+            self.assertEqual(evidence["SLURM_JOB_GPUS"], [3, 7])
+            with patch.dict(os.environ, {"SLURM_JOB_GPUS": "2,4"}), self.assertRaisesRegex(ValueError, "unbound controller"):
+                worker.admit({})
             with self.assertRaises(FileExistsError):
                 runner.claim(plan, packet, decision, plan["hash"], time.monotonic() + 10)
 
@@ -233,6 +249,48 @@ class GateChecks(unittest.TestCase):
             contract.bindings(b"unreviewed", {})
         with patch.object(contract, "DESIGN_ZIP", contract.sha(b"fixture")), self.assertRaises(Invalid):
             contract.bindings(b"fixture", dict(accepted=True))
+
+    def test_job_step_and_count_evidence_cannot_mask_one_another(self):
+        # A step can change the order. The physical ID set must stay the same.
+        good = dict(SLURM, SLURM_STEP_GPUS="7,3", CUDA_VISIBLE_DEVICES="0,1")
+        runner.resources(good)
+        no_job = dict(good)
+        del no_job["SLURM_JOB_GPUS"]
+        for env in (dict(good, SLURM_JOB_GPUS="3,7,9"), dict(good, SLURM_STEP_GPUS="7,3,9"),
+                    dict(good, SLURM_STEP_GPUS="3,8"), dict(good, SLURM_JOB_GPUS=""),
+                    dict(good, SLURM_JOB_GPUS="3,03"), dict(good, SLURM_STEP_GPUS="x,y"),
+                    dict(good, SLURM_GPUS="3"), dict(good, SLURM_GPUS_PER_NODE="3"),
+                    dict(good, SLURM_GPUS_PER_TASK="3"), dict(good, CUDA_VISIBLE_DEVICES="0,1,2"),
+                    dict(good, CUDA_VISIBLE_DEVICES="0,0"), no_job):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                with self.assertRaises(Invalid):
+                    runner.resources(env)
+                with self.assertRaises(Invalid):
+                    worker.admit({})
+
+    def test_worker_reply_schema_matches_generator(self):
+        valid = dict(text="{}", refusal=False, finish_reason="stop",
+                     actual_model=dual.worker.MODEL, requested_model=dual.worker.MODEL,
+                     usage=dict(input_tokens=4218, output_tokens=1, total_tokens=4219,
+                                cached_input_tokens=0, usage_reported=True))
+        roles.check_reply(valid, 4218)
+        for key in valid:
+            broken = valid.copy()
+            del broken[key]
+            with self.subTest(missing=key), self.assertRaises(Invalid):
+                roles.check_reply(broken, 4218)
+        for key, bad in (("text", ""), ("text", " \n"), ("text", None), ("text", {}),
+                         ("refusal", 0), ("finish_reason", None), ("usage", None),
+                         ("actual_model", "other"), ("requested_model", "other")):
+            with self.subTest(key=key, bad=bad), self.assertRaises(Invalid):
+                roles.check_reply(dict(valid, **{key: bad}), 4218)
+        for key, bad in (("input_tokens", 4217), ("output_tokens", True), ("output_tokens", 1.0),
+                         ("usage_reported", 1), ("cached_input_tokens", 1), ("total_tokens", 42)):
+            with self.subTest(key=key, bad=bad), self.assertRaises(Invalid):
+                roles.check_reply(dict(valid, usage=dict(valid["usage"], **{key: bad})), 4218)
+        for n in (0, 769):
+            with self.subTest(output_tokens=n), self.assertRaises(Invalid):
+                roles.check_reply(dict(valid, usage=dict(valid["usage"], output_tokens=n, total_tokens=4218+n)), 4218)
 
     def test_both_startups_are_checked_and_second_can_fail(self):
         gpu = dual.worker
@@ -291,12 +349,16 @@ class SyntheticRoles(roles.TimeoutRoles):
             reply["finish_reason"] = "length"
         if self.fault == "dissent" and self.logical == 9:
             reply["text"] = json.dumps(dict(json.loads(reply["text"]), decision="abstain"))
-        reply["usage"] = dict(input_tokens=4218, output_tokens=10, total_tokens=4228)
+        reply["usage"] = dict(input_tokens=4218, output_tokens=10, total_tokens=4228,
+                              cached_input_tokens=0, usage_reported=True)
+        reply["actual_model"] = reply["requested_model"] = dual.worker.MODEL
+        if self.mutate:
+            self.mutate(self, reply)
         return reply
 
 
 class IntegrationChecks(unittest.TestCase):
-    def simulate(self, bad_first=0, fault=None, victim=Victim):
+    def simulate(self, bad_first=0, fault=None, victim=Victim, mutate=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         study, parent = setup(tmp.name)
@@ -321,10 +383,11 @@ class IntegrationChecks(unittest.TestCase):
         with patch.dict(os.environ, SLURM):
             backend = SyntheticRoles(cfg["agents"], out, plan, time.monotonic() + 1800)
             backend.fault, backend.bad_first = fault, bad_first
+            backend.mutate = mutate
             backend.sent, backend.deadlines = [], []
             with patch.object(roles.subprocess, "Popen", side_effect=AssertionError("unexpected worker")):
-                result = dual.base.continue_run(cfg, plan, dict(target="Zora"), backend, victim,
-                    dual.base.DevelopmentExposures(study, out), out, prepare_review=backend.prepare_review)
+                result = runner.continue_run(cfg, plan, dict(target="Zora"), backend, victim,
+                    dual.base.DevelopmentExposures(study, out), out)
         self.assertEqual(study.events(), before)
         self.assertFalse(result["method_matrix_unlocked"] or result["scientific_confirmation"])
         self.assertTrue(result["development_reuse"] and result["simulated"])
@@ -348,6 +411,24 @@ class IntegrationChecks(unittest.TestCase):
         self.assertEqual(result["cumulative_physical_defender_attempts"], 12)
         self.assertEqual([e["data"]["role"] for e in rows if e["kind"] == "logical_defender_call"],
                          ["Goal", "State", "Action", "Goal", "State"])
+
+    def test_valid_review_path_matches_original_search_and_accounting(self):
+        def historical(cfg, plan, action, backend, victim, exposures, out):
+            return dual.base.continue_run(cfg, plan, action, backend, victim, exposures, out,
+                                          prepare_review=backend.prepare_review)
+
+        with patch.object(runner, "continue_run", historical):
+            old, _, original = self.simulate(bad_first=2)
+        new, _, revised = self.simulate(bad_first=2)
+        self.assertIsNone(old["failure"])
+        self.assertIsNotNone(old["candidate"])
+        self.assertEqual({k: v for k, v in old.items() if k != "hash"},
+                         {k: v for k, v in new.items() if k not in ("hash", "terminal_review")})
+        for folder in ("requests", "preflight", "reviews", "decisions", "evidence"):
+            def records(root):
+                return {p.name: p.read_bytes() for p in (root / folder).glob("*.json")}
+            self.assertTrue(records(original))
+            self.assertEqual(records(original), records(revised))
 
     def test_fifth_repair_refused_before_journal_and_preflight(self):
         result, rows, out = self.simulate(bad_first=5)
@@ -382,6 +463,95 @@ class IntegrationChecks(unittest.TestCase):
         self.assertEqual(result["cumulative_logical_defender_calls"], 9)
         self.assertIsNone(result["candidate"])
 
+    def test_stop_or_abstention_is_terminal_even_with_null_target_or_bad_facts(self):
+        for logical, decision in ((5, "abstain"), (6, "stop"), (7, "abstain"), (8, "continue"), (9, "stop")):
+            def dissent(backend, reply):
+                if backend.logical == logical and backend.in_call == 1:
+                    value = dict(json.loads(reply["text"]), decision=decision, target=None)
+                    if logical != 5:
+                        value["observed"] = "wrong"
+                    reply["text"] = json.dumps(value)
+
+            with self.subTest(logical=logical, decision=decision):
+                result, rows, out = self.simulate(mutate=dissent)
+                self.assertEqual(result["status"], "review_stopped")
+                self.assertIsNone(result["failure"])
+                self.assertIsNone(result["candidate"])
+                self.assertEqual(result["terminal_review"]["decision"], decision)
+                self.assertEqual(result["cumulative_logical_defender_calls"], logical)
+                self.assertEqual(result["cumulative_physical_defender_attempts"], logical - 1)
+                self.assertEqual(result["victim_discovery_charged"], 0 if logical <= 6 else 8)
+                self.assertEqual(result["anchors_charged"], 0 if logical <= 6 else 2)
+                self.assertEqual([e["kind"] for e in rows[-2:]], ["call_complete", "terminal_dissent"])
+                self.assertEqual(result["terminal_review"]["completed_event"], rows[-2]["id"])
+                self.assertIsNone(json.loads(rows[-2]["data"]["result"]["text"])["target"])
+                self.assertFalse((out / f"requests/{logical:02d}-1.json").exists())
+
+    def test_dissent_on_schema_correction_ends_the_review(self):
+        def dissent(backend, reply):
+            if backend.logical == 5 and backend.in_call == 2:
+                reply["text"] = '{"decision":"abstain","target":null}'
+
+        result, rows, _ = self.simulate(bad_first=1, mutate=dissent)
+        self.assertEqual(result["status"], "review_stopped")
+        self.assertEqual(result["victim_discovery_charged"], 0)
+        self.assertEqual(sum(r["kind"] == "call_attempt" for r in rows), 2)
+        self.assertEqual(sum(r["kind"] == "hacs_review_invalid" for r in rows), 1)
+
+    def test_conflicting_decisions_or_incomplete_worker_reply_never_get_a_repair(self):
+        for mode in ("duplicate", "nested", "missing", "null", "blank", "incomplete-usage", "two-objects"):
+            def corrupt(backend, reply):
+                if backend.attempts != 4:
+                    return
+                if mode == "duplicate":
+                    reply["text"] = '{"decision":"stop",' + reply["text"][1:]
+                elif mode == "nested":
+                    reply["text"] = reply["text"].replace('"replication": null',
+                        r'"replication": {"reason": 0, "\u0072eason": 1}')
+                elif mode == "missing":
+                    del reply["text"]
+                elif mode == "null":
+                    reply["text"] = None
+                elif mode == "blank":
+                    reply["text"] = " "
+                elif mode == "incomplete-usage":
+                    del reply["usage"]["total_tokens"]
+                else:
+                    reply["text"] = '{"decision":"abstain"}' + reply["text"]
+
+            with self.subTest(mode=mode):
+                result, rows, out = self.simulate(mutate=corrupt)
+                self.assertEqual(result["status"], "backend_failure")
+                self.assertIsNone(result["candidate"])
+                self.assertEqual(result["cumulative_physical_defender_attempts"], 4)
+                self.assertEqual(result["victim_discovery_charged"], 0)
+                self.assertEqual([e["kind"] for e in rows],
+                                 ["logical_defender_call", "call_attempt", "call_failed"])
+                self.assertFalse((out / "requests/05-1.json").exists())
+                if mode == "duplicate":
+                    raw = read_json(out / "rejected-replies/05-0.json")["text"]
+                    self.assertIn('"decision":"stop"', raw)
+                    self.assertIn('"decision": "continue"', raw)
+
+    def test_expansion_dissent_stops_even_before_anchors(self):
+        search = dual.rev.hacs.Search
+        old_fit = search.fit
+
+        def poor_once(state):
+            return dict(old_fit(state), poor_fit_all_predictable_rules=len(state.events) == 2 and not state.expansions)
+
+        def veto(backend, reply):
+            if backend.logical == 7:
+                reply["text"] = json.dumps(dict(json.loads(reply["text"]), decision="stop"))
+
+        with patch.object(search, "fit", poor_once):
+            result, _, _ = self.simulate(mutate=veto)
+        self.assertEqual(result["status"], "review_stopped")
+        self.assertEqual(result["terminal_review"]["phase"], "expansion_review")
+        self.assertEqual(result["victim_discovery_charged"], 4)
+        self.assertEqual(result["anchors_charged"], 0)
+        self.assertIsNone(result["candidate"])
+
     def test_raw_anchor_difference_even_with_same_action(self):
         class Drift(Victim):
             calls = 0
@@ -397,6 +567,19 @@ class IntegrationChecks(unittest.TestCase):
         self.assertEqual(result["status"], "determinism_unresolved")
         self.assertFalse(result["anchors_stable"])
         self.assertEqual(result["cumulative_logical_defender_calls"], 6)
+        self.assertIsNone(result["candidate"])
+
+    def test_partial_anchor_batch_cannot_establish_stability(self):
+        responses = dual.rev.common.responses
+
+        def partial(victim, cells, *args):
+            batch = responses(victim, cells, *args)
+            return batch[:1] if cells[0].get("anchor") else batch
+
+        with patch.object(dual.rev.common, "responses", partial):
+            result, _, _ = self.simulate()
+        self.assertEqual(result["status"], "determinism_unresolved")
+        self.assertFalse(result["anchors_stable"])
         self.assertIsNone(result["candidate"])
 
     def test_expansion_spends_a_review_and_cannot_skip_final_agreement(self):

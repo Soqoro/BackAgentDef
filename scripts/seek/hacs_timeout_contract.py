@@ -24,7 +24,7 @@ WEB = design.previous.WEB
 TEST = WEB + "/tests/seek/test_hacs_timeout_continuation.py"
 DOC = "docs/seek/HACS_TIMEOUT_IMPLEMENTATION.md"
 NEW = (TEST, DOC, "scripts/seek/hacs_timeout_contract.py", "scripts/seek/hacs_timeout_roles.py",
-       "scripts/seek/hacs_timeout_io.py", "scripts/seek/hacs_timeout_worker.py",
+       "scripts/seek/hacs_timeout_io.py", "scripts/seek/hacs_timeout_worker.py", "scripts/seek/hacs_timeout_search.py",
        "scripts/seek/hacs_timeout.sbatch", "scripts/seek/run_hacs_timeout_continuation.py")
 # Imported through the pre-existing review packager. Include for standalone replay.
 IMPORTS = ["scripts/seek/" + name + ".py" for name in (
@@ -50,7 +50,7 @@ def archive(raw):
                 and sum(info.file_size for info in z.infolist()) < 128 * 1024**2, "invalid packet layout")
         files = {n: z.read(n) for n in names if n != "manifest.json"}
         expected = {n: dict(bytes=len(data), sha256=sha(data)) for n, data in files.items()}
-        require(json.loads(z.read("manifest.json")) == expected, "packet manifest mismatch")
+        require(transport.strict_json(z.read("manifest.json")) == expected, "packet manifest mismatch")
     return files
 
 
@@ -153,11 +153,11 @@ def package(design_zip, decision, output):
 
 def verify(raw):
     entries = archive(raw)
-    decision = json.loads(entries["design/decision.private.json"])
+    decision = transport.strict_json(entries["design/decision.private.json"])
     plan, files, sources = bindings(entries["design/review.private.zip"], decision)
     require(subset(entries, "source/") == sources and entries["REVIEW.md"] == sources[DOC]
             and entries["implementation.private.json"] == encode(plan), "implementation mismatch")
-    checks = json.loads(entries["cpu-checks.json"])
+    checks = transport.strict_json(entries["cpu-checks.json"])
     require(checks["implementation_hash"] == plan["hash"] and checks["log_sha256"] == sha(entries["cpu-tests.log"]),
             "test evidence mismatch")
     return plan, files, decision
@@ -186,6 +186,7 @@ def authorize(plan, packet_sha, review, authorization):
     require(checked(plan)["design_hash"] == DESIGN and plan["parent_result_hash"] == design.RESULT
             and plan["hash"] == authorization, "explicit implementation authorization required")
     require(review.get("schema") == "independent_hacs_timeout_implementation_review_v1"
+            and review.get("implementation_decision") == "approve"
             and review.get("plan_hash") == plan["hash"] and review.get("zip_sha256") == packet_sha
             and review.get("design_hash") == DESIGN and review.get("parent_result_hash") == design.RESULT
             and all(review.get(k) is True for k in ("independent", "accepted", "implementation_approved"))

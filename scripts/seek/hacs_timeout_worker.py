@@ -8,6 +8,7 @@ import sys
 import time
 
 import hacs_dual_gpu_worker as dual
+from hacs_timeout_io import strict_json
 from seek.schemas import digest
 from seek.storage import events, read_json
 
@@ -61,13 +62,15 @@ class ObservedGeneration:
 def admit(request):
     """Only serve the live, authorized controller at its claimed location."""
     import hacs_timeout_contract as contract
+    allocation = contract.roles.resources(os.environ)
     out = contract.OUTPUT
-    context = read_json(out / "execution-context.json")
-    if (context["controller_pid"] != os.getppid() or context["slurm_job"] != os.environ["SLURM_JOB_ID"]
+    context = strict_json((out / "execution-context.json").read_bytes())
+    if (context["gpu_allocation"] != allocation or context["controller_pid"] != os.getppid()
+            or context["slurm_job"] != os.environ["SLURM_JOB_ID"]
             or context["implementation"] != request["implementation"] or (out / "result.json").exists()):
         raise ValueError("unbound controller")
-    plan = read_json(out / "implementation.private.json")
-    review = read_json(out / "implementation-review.private.json")
+    plan = strict_json((out / "implementation.private.json").read_bytes())
+    review = strict_json((out / "implementation-review.private.json").read_bytes())
     contract.authorize(plan, contract.sha(Path(context["packet"]).read_bytes()), review, context["implementation"])
     if (time.monotonic() >= context["work_deadline"] or digest(request["config"]) != plan["worker_config_sha256"]
             or contract.sha(Path(__file__).read_bytes()) != plan["source_files"]["scripts/seek/hacs_timeout_worker.py"]
@@ -101,7 +104,7 @@ def serve(fd):
     generator = None
     last = 3
     for line in sys.stdin.buffer:
-        request = json.loads(line)
+        request = strict_json(line)
         key = request["request_id"]
         with contextlib.redirect_stdout(sys.stderr):
             if generator is None:

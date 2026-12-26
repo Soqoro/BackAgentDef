@@ -1,6 +1,7 @@
 """One-request-at-a-time POSIX pipe transport and whole-job supervision."""
 import ctypes
 import json
+import math
 import os
 import selectors
 import signal
@@ -10,6 +11,30 @@ import time
 FRAME_LIMIT = 1024 * 1024
 CLEANUP_RESERVE = 30
 WALL_SECONDS = 10800
+
+
+def _unique_fields(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate JSON field")
+        value[key] = item
+    return value
+
+
+def _finite_number(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("nonfinite JSON number")
+    return value
+
+
+def strict_json(data):
+    """Reject ambiguous objects at every nesting depth, including escaped keys."""
+    if isinstance(data, (bytes, bytearray)):
+        data = data.decode("utf-8")
+    return json.loads(data, object_pairs_hook=_unique_fields,
+                      parse_constant=_finite_number, parse_float=_finite_number)
 
 
 def remaining(deadline):
@@ -62,7 +87,7 @@ def exchange(process, request, deadline):
                 break
     if frame.count(b"\n") != 1 or frame[-1:] != b"\n":
         raise ValueError("unexpected data after reply")
-    value = json.loads(frame)
+    value = strict_json(frame)
     if not isinstance(value, dict) or value.get("request_id") != request["request_id"]:
         raise ValueError("unbound defender frame")
     if "error" in value:

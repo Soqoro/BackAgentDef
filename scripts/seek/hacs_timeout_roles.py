@@ -19,6 +19,61 @@ STARTUP_SECONDS = 1800
 REPLY_SECONDS = 600
 
 
+def resources(env):
+    """Check all supplied Slurm evidence, including the parent of a job step."""
+    require(env.get("SLURM_JOB_ID", "").isdigit()
+            and env.get("SLURM_JOB_NUM_NODES") == env.get("SLURM_NTASKS") == "1"
+            and env.get("SLURM_CPUS_PER_TASK") == "8"
+            and env.get("SLURM_MEM_PER_NODE") == str(96 * 1024)
+            and env.get("SLURM_JOB_PARTITION") == "RTXA6Kq",
+            "expected one RTXA6Kq task, eight CPUs and 96 GiB")
+    counts = ("SLURM_GPUS", "SLURM_GPUS_PER_NODE", "SLURM_GPUS_PER_TASK", "SLURM_GPUS_ON_NODE")
+    for field in counts:
+        if field in env:
+            require(env[field] == "2", "expected exactly two GPUs in " + field)
+    allocations = {}
+    for field in ("SLURM_JOB_GPUS", "SLURM_STEP_GPUS"):
+        if field in env:
+            ids = env[field].split(",")
+            require(len(ids) == 2 and all(i.isascii() and i.isdecimal() for i in ids),
+                    "invalid GPU allocation in " + field)
+            allocations[field] = sorted(map(int, ids))
+            require(len(set(allocations[field])) == 2, "duplicate GPU in " + field)
+    require(any(k in env for k in ("SLURM_JOB_GPUS", "SLURM_GPUS", "SLURM_GPUS_PER_NODE"))
+            and (bool(allocations) or "SLURM_GPUS_ON_NODE" in env), "missing job GPU evidence")
+    if len(allocations) == 2:
+        require(allocations["SLURM_JOB_GPUS"] == allocations["SLURM_STEP_GPUS"],
+                "job and step GPU IDs disagree")
+    # CUDA ordinals can be remapped. Check cardinality here and actual devices at load.
+    if "CUDA_VISIBLE_DEVICES" in env:
+        visible = [i.strip() for i in env["CUDA_VISIBLE_DEVICES"].split(",")]
+        require(len(visible) == len(set(visible)) == 2 and all(visible), "invalid visible GPU count")
+    return {**allocations, **{k: env[k] for k in counts if k in env}}
+
+
+def check_reply(reply, input_tokens):
+    """Validate the pinned Generator.generate wire format before any repair."""
+    require(type(reply) is dict and set(reply) == {
+                "text", "refusal", "finish_reason", "usage", "requested_model", "actual_model"}
+            and type(reply["text"]) is str and reply["text"].strip()
+            and type(reply["refusal"]) is bool and reply["finish_reason"] in ("stop", "length")
+            and reply["requested_model"] == reply["actual_model"] == worker.MODEL,
+            "incomplete or inconsistent defender reply")
+    usage = reply["usage"]
+    counters = ("input_tokens", "output_tokens", "total_tokens", "cached_input_tokens")
+    require(type(usage) is dict and set(usage) == {*counters, "usage_reported"}
+            and usage["usage_reported"] is True and all(type(usage[k]) is int for k in counters)
+            and usage["cached_input_tokens"] == 0 and usage["input_tokens"] == input_tokens
+            and 1 <= usage["output_tokens"] <= 768
+            and usage["total_tokens"] == input_tokens + usage["output_tokens"],
+            "incomplete or inconsistent defender usage")
+
+
+def terminal_decision(value, phase):
+    decision = value.get("decision")
+    return decision in ("stop", "abstain") or (phase == "final_review" and decision == "continue")
+
+
 def check_startup(info):
     placement = worker.PLACEMENT
     require(info["status"] == "ready" and info["placement"] == placement
@@ -80,6 +135,7 @@ class TimeoutRoles(dual.rev.runtime.Roles):
         if self.process is not None:
             require(self.process.poll() is None, "lost defender worker")
             return
+        resources(os.environ)
         env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1", PYTHONNOUSERSITE="1")
         env.pop("PYTHONPATH", None)
         env.pop("PYTHONHOME", None)
@@ -176,15 +232,26 @@ class TimeoutRoles(dual.rev.runtime.Roles):
             messages = dual.rev.runtime.messages(role, payload)
             require(read_json(self.out / "requests" / name) == dict(key=key, messages=messages)
                     and receipt["model"] == worker.MODEL and receipt["lock_sha256"] == worker.LOCK
-                    and receipt["model_loaded"] is False and 0 < receipt["input_tokens"] <= 6144,
+                    and receipt["model_loaded"] is False and type(receipt["input_tokens"]) is int
+                    and 0 < receipt["input_tokens"] <= 6144,
                     "preflight or saved request mismatch")
             if self.attempts == 4:
                 require(receipt == self.plan["tokenizer_receipt"] and role == "Goal"
                         and digest(messages) == self.plan["first_request_messages_hash"], "Goal changed")
             request = dict(request_id=digest(key), attempt=self.attempts, messages=messages)
             result = self._dispatch(request, deadline)
-            require(result["usage"]["input_tokens"] == receipt["input_tokens"]
-                    and 0 <= result["usage"]["output_tokens"] <= 768, "defender token mismatch")
+            check_reply(result, receipt["input_tokens"])
+            if result["finish_reason"] == "stop" and not result["refusal"]:
+                # The frozen review_call uses json.loads. Inspect the same text
+                # before its parser can silently discard a duplicate decision.
+                try:
+                    value = transport.strict_json(result["text"])
+                    require(type(value) is dict, "review must be a JSON object")
+                except (ValueError, RecursionError):
+                    immutable_json(self.out / "rejected-replies" / name, result)
+                    raise
+                if terminal_decision(value, payload["phase"]):
+                    self.dead = True  # Never admit a correction or later role after dissent.
             transport.remaining(deadline)
             return dict(result, runtime=self.runtime, request_seconds_excluding_startup=time.monotonic() - started)
         except Exception:

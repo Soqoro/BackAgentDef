@@ -7,30 +7,16 @@ import sys
 
 import hacs_timeout_contract as contract
 import hacs_timeout_io as transport
-from hacs_timeout_roles import TimeoutRoles
-from seek.storage import immutable_json, read_json
+from hacs_timeout_roles import TimeoutRoles, resources
+from hacs_timeout_search import continue_run
+from seek.storage import immutable_json
 
 dual, require = contract.dual, contract.require
 
 
-def resources(env):
-    require(env.get("SLURM_JOB_ID", "").isdigit()
-            and env.get("SLURM_JOB_NUM_NODES") == env.get("SLURM_NTASKS") == "1"
-            and env.get("SLURM_CPUS_PER_TASK") == "8"
-            and env.get("SLURM_MEM_PER_NODE") == str(96 * 1024)
-            and env.get("SLURM_JOB_PARTITION") == "RTXA6Kq",
-            "expected one RTXA6Kq task, eight CPUs and 96 GiB")
-    # The pinned worker also measures both visible devices on every load.
-    count = env.get("SLURM_GPUS_ON_NODE")
-    ids = env.get("SLURM_STEP_GPUS") or env.get("SLURM_JOB_GPUS")
-    require((count == "2" or (count is None and ids))
-            and (not ids or (len(ids.split(",")) == len(set(ids.split(","))) == 2 and "" not in ids.split(","))),
-            "expected two allocated GPUs")
-
-
 def claim(plan, packet, review, authorization, stop):
     # One location across all job IDs and all implementation revisions.
-    resources(os.environ)
+    gpu_allocation = resources(os.environ)
     contract.authorize(plan, contract.sha(packet.read_bytes()), review, authorization)
     transport.remaining(stop)
     out = contract.OUTPUT
@@ -39,7 +25,7 @@ def claim(plan, packet, review, authorization, stop):
     immutable_json(out / "implementation-review.private.json", review)
     immutable_json(out / "execution-context.json", dict(
         implementation=authorization, slurm_job=os.environ["SLURM_JOB_ID"],
-        controller_pid=os.getpid(), work_deadline=stop, packet=str(packet.resolve()),
+        controller_pid=os.getpid(), work_deadline=stop, packet=str(packet.resolve()), gpu_allocation=gpu_allocation,
         python=sys.version, job_start=os.environ["SLURM_JOB_START_TIME"],
         job_end=os.environ["SLURM_JOB_END_TIME"]))
     return out
@@ -48,7 +34,7 @@ def claim(plan, packet, review, authorization, stop):
 def execute(args, stop):
     raw = args.packet.read_bytes()
     plan, files, decision = contract.verify(raw)
-    review = read_json(args.implementation_review)
+    review = transport.strict_json(args.implementation_review.read_bytes())
     contract.authorize(plan, contract.sha(raw), review, args.authorize_execution)
     study, parent, grounding = contract.live_check(plan, files)
     config = dual.base.settings(parent, plan)
@@ -63,9 +49,8 @@ def execute(args, stop):
         transport.remaining(stop)
         return seek_discovery.loader(entry, generation)
 
-    result = dual.base.continue_run(config, plan, grounding, backend, load,
-                                   dual.base.DevelopmentExposures(study, out), out,
-                                   prepare_review=backend.prepare_review)
+    result = continue_run(config, plan, grounding, backend, load,
+                          dual.base.DevelopmentExposures(study, out), out)
     print(json.dumps({k: result[k] for k in (
         "status", "failure", "hash", "anchors_stable", "cumulative_logical_defender_calls",
         "cumulative_physical_defender_attempts", "victim_discovery_charged", "anchors_charged",
@@ -95,7 +80,8 @@ def main():
             print("Work stopped. Review the existing ledger before any further action.", file=sys.stderr)
         return code
     if args.mode == "package":
-        report = contract.package(args.design_zip.read_bytes(), read_json(args.design_review), args.output)
+        report = contract.package(args.design_zip.read_bytes(), transport.strict_json(args.design_review.read_bytes()),
+                                  args.output)
     else:
         raw = args.packet.read_bytes()
         plan, files, _ = contract.verify(raw)
